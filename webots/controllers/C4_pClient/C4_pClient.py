@@ -40,9 +40,9 @@ compass.enable(timestep)
 #                 built, then try every visiting order (targets <= 7, so brute
 #                 force is exact) to get the shortest closed path
 #                 start(target 0) -> all targets -> start.
-#                 Writes planning.out (the path) and mapping.out (the map).
-#   3. RUN      - drive back to the start, then drive the planned tour and stop
-#                 on the start node.
+#                 Writes planning.path (the path) and mapping.map (the map).
+#   3. RUN      - drive back to the start, then drive the planned tour if there
+#                 is enough time left, and stop on the start node.
 #
 # Mapping details (same as the C2 explorer):
 #
@@ -56,9 +56,9 @@ compass.enable(timestep)
 #   * The ground sensors confirm the segment currently being driven on.
 #
 # Exploration: always head for the closest node that still has a segment
-# we have not seen, using only segments we know exist. The path is followed
-# with pure pursuit, so the robot takes corners as smooth arcs instead of
-# stopping and turning on the spot (it only spins in place for U-turns).
+# we have not seen, using only segments we know exist. On straight segments
+# the ground sensors keep the robot on the line (pure pursuit on the estimated
+# pose near the nodes), and it stops and turns on the spot at every corner.
 # When nothing is left to explore (or time runs short) mapping ends and the
 # planning phase starts.
 # ==========================================================================
@@ -73,7 +73,7 @@ import os
 # --- Geometry of the maze and of the e-puck -------------------------------
 CELL = 0.15                 # distance between maze nodes (m)
 GPS_OFFSET = 0.0095         # the GPS sits 9.5 mm behind the robot centre
-WHEEL_RADIUS = 0.0205
+WHEEL_RADIUS = 0.0200
 AXLE_LENGTH = 0.052
 MAX_WHEEL_SPEED = 6.27
 
@@ -83,16 +83,30 @@ CAM_TILT = 0.47             # camera_rotation 0 1 0 0.47 in the world file
 DARK_LEVEL = 90             # a pixel is "line" if max(R, G, B) is below this
 VIEW_MIN, VIEW_MAX = 0.04, 0.22   # trusted ground distance in front (m)
 SAMPLE_POINTS = (0.35, 0.5, 0.65)   # where along a segment we look
-VOTES_TO_DECIDE = 2       # votes needed to say "there is a line"
-VOTES_TO_REJECT = 4       # votes needed to say "no line here"
+VOTES_TO_DECIDE = 4       # votes needed to say "there is a line"
+                          # (FIX: was 2, so a single dark pixel (+2) made a line;
+                          #  now it takes two)
+VOTES_TO_REJECT = 6       # votes needed to say "no line here"
+LOOK_DECIDE = 3           # FIX: after looking 10 times, a line needs this many votes
 MAX_TURN_RATE = 1.0       # ignore the camera while turning faster (rad/s)
 
 GROUND_DARK = 600           # ground sensor reading over a black line
 
 # --- Motion ----------------------------------------------------------------
 CRUISE_SPEED = 0.125         # m/s on straight lines
-LOOKAHEAD = 0.045           # pure pursuit look-ahead distance (m)
-CORNER_SPEED = 0.06         # speed while going round a corner
+LOOKAHEAD = 0.03            # pure pursuit look-ahead distance (m) (FIX: was 0.045)
+CORNER_SPEED = 0.035        # speed while going round a corner (FIX: was 0.06)
+PIVOT_CORNERS = True        # FIX: stop and turn on the spot at corners
+LINE_FOLLOW = True          # FIX: steer with the ground sensors mid-segment
+LF_CURV = 12.0              # 1/m, steering towards the line when an outer sensor sees it
+DEBUG_ROUTE = True
+LINE_SEARCH = True          # FIX: line lost mid-segment -> stop and sweep for it
+SEARCH_DIST = 0.012         # all ground sensors white this long (m) = line lost
+SEARCH_SWEEP = (0.7, -0.7, 1.4, -1.4)   # sweep angles around the segment heading
+SAFETY_NET = False          # FIX tried and turned off: with ~15 mm pose error at
+                            # nodes it ruled out REAL lines and trapped the robot
+NO_LINE_DIST = 0.025        # FIX: all ground sensors white for this long mid-segment = no line
+NO_LINE_MARGIN = 0.02       # ... counted only this far from both nodes
 REPLAN_DIST = 0.07          # replan this far before reaching the next node
 STOP_TOLERANCE = 0.008
 SPIN_SPEED = 6.0            # wheel speed when turning on the spot (rad/s)
@@ -106,10 +120,10 @@ TARGET_OFFSET = 0.04        # sample this far from the node, diagonally,
                             # so we look at the square and not the black line
 MIN_SATURATION = 70         # max(R,G,B) - min(R,G,B) for a "coloured" pixel
 TARGET_VOTES = 3            # votes needed to accept a target at a node
-PLAN_FILE = "planning.out"
+PLAN_FILE = "planning.path"     # FIX: the assignment asks for a .path file
 
 # --- Map output --------------------------------------------------------------
-MAP_FILE = "mapping.out"
+MAP_FILE = "mapping.map"        # FIX: the assignment asks for a .map file
 MAP_COLS, MAP_ROWS = 49, 21
 
 DIRS = [(1, 0), (0, 1), (-1, 0), (0, -1)]   # east, north, west, south
@@ -133,12 +147,23 @@ class MazeMap:
     def __init__(self):
         self.votes = {}
         self.driven = set()     # segments we have driven along: certain
+        self.fixed = set()      # FIX: decided while standing on a node facing it
 
     def add(self, e, vote):
-        if e in self.driven:
+        if e in self.driven or e in self.fixed:
             return
         v = self.votes.get(e, 0) + vote
         self.votes[e] = max(-8, min(8, v))
+
+    def decide(self, e, line):
+        """FIX: a firm decision made at a node. Before, the decision was put
+        exactly on the vote threshold, so one camera sample afterwards made the
+        segment 'unknown' again and the robot kept coming back to look at it
+        (back and forth 50 times between two nodes on C3-lab)."""
+        if e in self.driven:
+            return
+        self.votes[e] = 8 if line else -8
+        self.fixed.add(e)
 
     def confirm(self, e):
         self.votes[e] = 8
@@ -232,6 +257,24 @@ class Explorer:
         self.frame = 0
         self.started = False
         self.last_write = 0.0
+        self.white_run = 0.0
+        self.move_time = 0.0        # FIX: time spent driving, for time estimates
+        self.moved_cells = 0
+        self.reopen_count = 0
+        self.lost_run = 0.0
+        self.lost_prev = None
+        self.no_search = None
+
+    def cell_time(self):
+        """FIX: measured seconds per segment (was CELL / (0.8 * CRUISE_SPEED)
+        = 1.5 s, too optimistic with stops and pivots at corners)."""
+        if self.moved_cells < 5:
+            return 2.2
+        return max(1.5, self.move_time / self.moved_cells)
+
+    def expected_targets(self):
+        # ids 0 .. n-1; white (id 6) cannot be seen on the white floor
+        return self.n_targets - (1 if self.n_targets >= 7 else 0)
 
     # --- sensing -------------------------------------------------------------
     def read_pose(self):
@@ -330,7 +373,8 @@ class Explorer:
         best = {}
         for node, votes in self.target_votes.items():
             tid = max(votes, key=votes.get)
-            if tid == 0 or tid >= self.n_targets or votes[tid] < TARGET_VOTES:
+            if tid == 0 or tid >= self.n_targets or votes[tid] < TARGET_VOTES \
+                    or node == self.start:      # FIX: the start is target 0 only
                 continue
             if tid not in best or votes[tid] > best[tid][0]:
                 best[tid] = (votes[tid], node)
@@ -346,6 +390,7 @@ class Explorer:
         last = self.last_node
         if last is not None and abs(last[0] - self.node[0]) + abs(last[1] - self.node[1]) == 1:
             self.map.confirm(edge(last, self.node))
+            self.moved_cells += 1
         self.last_node = self.node
 
     def check_ground(self):
@@ -369,7 +414,7 @@ class Explorer:
             self.map.add(edge(a, (a[0] + 1, a[1])), 1)
 
     # --- planning ------------------------------------------------------------
-    def plan(self, start, heading, goal_test, shortest=False):
+    def plan(self, start, heading, goal_test, shortest=False, allow_unknown=False):
         """Dijkstra over known segments; turning costs a little extra.
 
         With shortest=True turns only break ties, so the route has the
@@ -391,7 +436,8 @@ class Explorer:
                 return list(reversed(path))
             for k, d in enumerate(DIRS):
                 m = (n[0] + d[0], n[1] + d[1])
-                if not self.map.state(edge(n, m)):
+                st = self.map.state(edge(n, m))
+                if not (st or (allow_unknown and st is None)):
                     continue
                 turn = (k - h) % 4
                 if shortest:
@@ -412,9 +458,30 @@ class Explorer:
             route = self.plan(start, heading, self.map.unknown_dirs)
             if route is not None:
                 home = self.plan(route[-1], heading, lambda n: n == self.start)
-                needed = (len(route) + len(home or [])) * CELL / (0.8 * CRUISE_SPEED) + 5
+                needed = (len(route) + len(home or [])) * self.cell_time() + 5
                 if needed < t_left:
+                    g = route[-1]
+                    if DEBUG_ROUTE:
+                        print("[route] t=%.1f %s -> %s unknown %s votes %s" % (
+                            self.robot.getTime(), start, g, self.map.unknown_dirs(g),
+                            [self.map.votes.get(edge(g, (g[0] + d[0], g[1] + d[1])), 0)
+                             for d in self.map.unknown_dirs(g)]))
                     return route
+            elif self.reopen_count < 2 and len(self.targets()) < self.expected_targets() \
+                    and t_left > 60:
+                # FIX: nothing left to explore but targets are missing: some
+                # "no line" decisions were wrong; forget them and look again
+                self.reopen_count += 1
+                n = 0
+                for e, v in list(self.map.votes.items()):
+                    if v < 0 and e not in self.map.driven:
+                        self.map.votes[e] = 0
+                        self.map.fixed.discard(e)
+                        n += 1
+                print("[fix] %d of %d targets found: re-opened %d rejected segments"
+                      % (len(self.targets()), self.expected_targets(), n))
+                if n:
+                    return self.choose_route(start, heading)
             self.going_home = True
             print("Mapping finished at %.1f s" % self.robot.getTime())
             self.finish_mapping(start, heading)
@@ -423,7 +490,27 @@ class Explorer:
         if not self.waypoints:
             return None
         goal = self.waypoints[0]
-        return self.plan(start, heading, lambda n: n == goal, shortest=True)
+        route = self.plan(start, heading, lambda n: n == goal, shortest=True)
+        if route is None:
+            # FIX: no known route (e.g. a segment was wrongly rejected):
+            # allow segments we are not sure about instead of standing still
+            route = self.plan(start, heading, lambda n: n == goal, shortest=True,
+                              allow_unknown=True)
+            print("[fix] no known route to %s, trying unsure segments: %s"
+                  % (goal, "found" if route else "none"))
+            if route is None and not getattr(self, "reopened", False):
+                # never stand still: forget every "no line" decision that was
+                # not driven and look again
+                self.reopened = True
+                for e, v in list(self.map.votes.items()):
+                    if v < 0 and e not in self.map.driven:
+                        self.map.votes[e] = 0
+                route = self.plan(start, heading, lambda n: n == goal, shortest=True,
+                                  allow_unknown=True)
+                print("[fix] re-opened rejected segments: route %s" % ("found" if route else "none"))
+            if route is None:
+                self.waypoints.pop(0)   # skip this goal rather than wait forever
+        return route
 
     # --- planning the tour -----------------------------------------------------
     def bfs(self, src):
@@ -466,9 +553,12 @@ class Explorer:
 
     def write_plan(self, nodes):
         sx, sy = self.start
+        ids = {n: t for t, n in self.targets().items()}
         with open(PLAN_FILE, "w") as out:
             for n in nodes:
-                out.write("%d %d\n" % (n[0] - sx, n[1] - sy))
+                # "#n" marks a target cell (optional in the assignment)
+                tag = " #%d" % ids[n] if n in ids else ""
+                out.write("%d %d%s\n" % (n[0] - sx, n[1] - sy, tag))
         self.plan_written = True
 
     def finish_mapping(self, here, heading):
@@ -483,8 +573,8 @@ class Explorer:
 
         # drive the tour only if there is time for going home and the tour
         home = self.plan(here, heading, lambda n: n == self.start, shortest=True)
-        t_home = len(home or []) * CELL / (0.8 * CRUISE_SPEED) + 5
-        t_tour = len(nodes) * CELL / (0.8 * CRUISE_SPEED) + 3 * len(order) + 5
+        t_home = len(home or []) * self.cell_time() + 5
+        t_tour = len(nodes) * self.cell_time() + 3 * len(order) + 5
         t_left = self.final_time - self.robot.getTime()
         if t_home + t_tour < t_left:
             print("Driving home, then the planned tour")
@@ -530,10 +620,64 @@ class Explorer:
             px, py = px + ux * step, py + uy * step
         return px, py
 
+    def no_line_check(self):
+        """FIX: drive only on real lines. If all three ground sensors stay
+        white in the middle of the segment being driven, the line is not
+        there: forget it, and go back to the node we came from."""
+        if len(self.ground) < 3 or self.target < 1 or self.target >= len(self.path):
+            self.white_run = 0.0
+            return False
+        a, b = self.path[self.target - 1], self.path[self.target]
+        if abs(a[0] - b[0]) + abs(a[1] - b[1]) != 1:
+            self.white_run = 0.0
+            return False
+        ax, ay = node_xy(a)
+        ux, uy = (b[0] - a[0]), (b[1] - a[1])
+        sx = self.x + 0.03 * math.cos(self.th)      # centre ground sensor
+        sy = self.y + 0.03 * math.sin(self.th)
+        along = (sx - ax) * ux + (sy - ay) * uy
+        across = abs(-(sx - ax) * uy + (sy - ay) * ux)
+        heading_ok = abs(wrap(self.th - math.atan2(uy, ux))) < 0.15
+        white = all(g.getValue() > GROUND_DARK for g in self.ground)
+        if heading_ok and across < 0.008 and NO_LINE_MARGIN < along < CELL - NO_LINE_MARGIN and white:
+            prev = getattr(self, "prev_sensor", None)
+            if prev is not None:
+                self.white_run += math.hypot(sx - prev[0], sy - prev[1])
+            self.prev_sensor = (sx, sy)
+            if self.white_run > NO_LINE_DIST:
+                e = edge(a, b)
+                # first time: back to "unknown" so the camera looks again from
+                # the node; second time on the same segment: no line for sure
+                self.suspect = getattr(self, "suspect", set())
+                self.map.votes[e] = -8 if e in self.suspect else 0
+                self.suspect.add(e)
+                self.map.driven.discard(e)
+                self.n_no_line = getattr(self, "n_no_line", 0) + 1
+                print("[fix] no line between %s and %s at %.1f s: back to %s"
+                      % (a, b, self.robot.getTime(), a))
+                self.white_run = 0.0
+                self.prev_sensor = None
+                self.stop()
+                self.path = [b, a]      # drive back to the node we left
+                self.target = 1
+                return True
+        else:
+            self.white_run = 0.0
+            self.prev_sensor = None
+        return False
+
     def follow(self):
+        if SAFETY_NET and self.no_line_check():
+            return
+        if LINE_SEARCH and self.line_lost():
+            return
         gx, gy = node_xy(self.path[self.target])
         dist_next = math.hypot(gx - self.x, gy - self.y)
-        last = self.target == len(self.path) - 1
+        # FIX: stop on every node where the path turns and pivot there,
+        # instead of cutting the corner with an arc (arcs left the line and
+        # turned along-track error into cross-track error)
+        last = self.target == len(self.path) - 1 or \
+            (PIVOT_CORNERS and self.turns_at(self.target))
 
         if not last and dist_next < REPLAN_DIST:
             self.replan_from(self.path[self.target])
@@ -550,6 +694,11 @@ class Explorer:
                 self.stop()             # overshot slightly: good enough
                 self.mode = "arrived"
                 return
+            if abs(alpha) > 0.35 and dist_next > 0.015:
+                # FIX: turn on the spot towards the node instead of arcing
+                self.after_spin = "follow"
+                self.start_spin(math.atan2(gy - self.y, gx - self.x))
+                return
             v = min(CRUISE_SPEED, max(0.02, 1.2 * dist_next))
             curvature = 2.0 * math.sin(alpha) / max(dist_next, LOOKAHEAD)
         else:
@@ -560,14 +709,129 @@ class Explorer:
             v = CRUISE_SPEED / (1.0 + 0.04 * abs(curvature))
             for i in (self.target - 1, self.target):
                 cx, cy = node_xy(self.path[i])
-                if self.turns_at(i) and math.hypot(cx - self.x, cy - self.y) < 0.09:
+                if self.turns_at(i) and math.hypot(cx - self.x, cy - self.y) < 0.11:
                     v = min(v, CORNER_SPEED)
 
+        curvature = self.line_follow(curvature)
         if abs(alpha) > 1.6:
             self.after_spin = "follow"
             self.start_spin(math.atan2(gy - self.y, gx - self.x))
             return
         self.drive(v, v * curvature)
+
+    def segment_frame(self):
+        """(a, b, along of the centre ground sensor) for the segment being
+        driven, or None near nodes / on bends."""
+        if len(self.ground) < 3 or self.target < 1 or self.target >= len(self.path):
+            return None
+        a, b = self.path[self.target - 1], self.path[self.target]
+        if abs(a[0] - b[0]) + abs(a[1] - b[1]) != 1:
+            return None
+        ux, uy = b[0] - a[0], b[1] - a[1]
+        ax, ay = node_xy(a)
+        sx = self.x + 0.03 * math.cos(self.th)
+        sy = self.y + 0.03 * math.sin(self.th)
+        return a, b, (sx - ax) * ux + (sy - ay) * uy
+
+    def line_lost(self):
+        """FIX: all ground sensors white for a while in the middle of the
+        segment being driven: the robot drifted beside the line (pose error).
+        Stop and sweep for the line instead of driving on blind."""
+        f = self.segment_frame()
+        if f is None:
+            self.lost_run = 0.0
+            self.lost_prev = None
+            return False
+        a, b, along = f
+        seg_th = math.atan2(b[1] - a[1], b[0] - a[0])
+        white = all(g.getValue() > GROUND_DARK for g in self.ground)
+        if not white or not 0.02 < along < CELL - 0.02 \
+                or abs(wrap(self.th - seg_th)) > 0.3 or self.no_search == edge(a, b):
+            self.lost_run = 0.0
+            self.lost_prev = None
+            return False
+        if self.lost_prev is not None:
+            self.lost_run += math.hypot(self.x - self.lost_prev[0], self.y - self.lost_prev[1])
+        self.lost_prev = (self.x, self.y)
+        if self.lost_run < SEARCH_DIST:
+            return False
+        self.lost_run = 0.0
+        self.lost_prev = None
+        self.stop()
+        self.search = {"seg": (a, b), "base": seg_th, "i": 0}
+        self.mode = "search"
+        print("[fix] line lost between %s and %s at %.1f s: searching" % (a, b, self.robot.getTime()))
+        return True
+
+    def search_line(self):
+        a, b = self.search["seg"]
+        vertical = a[0] == b[0]
+        perp = 0 if vertical else 1
+        line = (a[0] if vertical else a[1]) * CELL
+        dark = [g.getValue() < GROUND_DARK for g in self.ground]
+        if any(dark):
+            k = 1 if dark[1] else dark.index(True)
+            ax, ay = node_xy(a)
+            ux, uy = b[0] - a[0], b[1] - a[1]
+            px, py = self.loc.ekf.sensor_point(k)
+            along = (px - ax) * ux + (py - ay) * uy
+            if 0.012 < along < CELL - 0.012:
+                self.stop()
+                shift = self.loc.snap_to_line(k, perp, line)
+                self.read_pose()
+                print("[fix] line found again at %.1f s, pose moved %.1f mm"
+                      % (self.robot.getTime(), shift * 1000))
+                self.mode = "follow"
+                return
+        seq = SEARCH_SWEEP
+        i = self.search["i"]
+        if i >= len(seq):
+            # no line here at all: forget the segment and go back
+            e = edge(a, b)
+            print("[fix] no line found between %s and %s: going back" % (a, b))
+            if e not in self.map.driven:
+                self.map.votes[e] = 0       # unsure again: the camera decides
+                self.map.fixed.discard(e)
+            self.no_search = e
+            self.stop()
+            self.path = [b, a]
+            self.target = 1
+            self.mode = "follow"
+            return
+        err = wrap(self.search["base"] + seq[i] - self.th)
+        if abs(err) < 0.05:
+            self.search["i"] = i + 1
+            return
+        speed = 2.0 if err > 0 else -2.0
+        self.left.setVelocity(-speed)
+        self.right.setVelocity(speed)
+
+    def line_follow(self, curvature):
+        """FIX: on a straight stretch, steer with the ground sensors so the
+        robot stays ON the line (the pose alone let it drift 2-3 cm beside
+        the line, where the sensors see only white and nothing corrects it)."""
+        if not LINE_FOLLOW or len(self.ground) < 3 or self.target < 1:
+            return curvature
+        a, b = self.path[self.target - 1], self.path[self.target]
+        if abs(a[0] - b[0]) + abs(a[1] - b[1]) != 1:
+            return curvature
+        ux, uy = b[0] - a[0], b[1] - a[1]
+        if abs(wrap(self.th - math.atan2(uy, ux))) > 0.5:
+            return curvature
+        ax, ay = node_xy(a)
+        sx = self.x + 0.03 * math.cos(self.th)
+        sy = self.y + 0.03 * math.sin(self.th)
+        along = (sx - ax) * ux + (sy - ay) * uy
+        if not 0.025 < along < CELL - 0.025:
+            return curvature            # crossing lines near the nodes
+        dark = [g.getValue() < GROUND_DARK for g in self.ground]   # left, centre, right
+        if dark[0] and not dark[2]:
+            return LF_CURV if not dark[1] else LF_CURV / 2      # line is to the left
+        if dark[2] and not dark[0]:
+            return -LF_CURV if not dark[1] else -LF_CURV / 2    # line is to the right
+        if dark[1]:
+            return 0.0                  # centred on the line: go straight
+        return curvature                # lost: fall back on the pose
 
     def turns_at(self, i):
         if i <= 0 or i + 1 >= len(self.path):
@@ -595,6 +859,11 @@ class Explorer:
             return
         self.path = ([incoming] if incoming else []) + route
         self.target = len(self.path) - len(route) + 1
+        if PIVOT_CORNERS and incoming is not None and \
+                (node[0] - incoming[0], node[1] - incoming[1]) != (nxt[0] - node[0], nxt[1] - node[1]):
+            # FIX: the new route turns at `node`: stop there and pivot
+            # (before, the robot cut this corner with an arc)
+            self.target -= 1
 
     def start_spin(self, heading):
         self.spin_heading = heading
@@ -625,9 +894,16 @@ class Explorer:
                 return
             # facing it and still unsure after a moment: trust what we see
             self.look_dirs.append(d)
+            # FIX: the ground sensors sit 3 cm ahead, on the faced segment
+            # (clear of the crossing lines at the node): dark = the line is there
+            if len(self.ground) == 3 and self.look_dirs.count(d) > 3 and \
+                    self.ground[1].getValue() < GROUND_DARK:
+                e = edge(here, (here[0] + d[0], here[1] + d[1]))
+                self.map.decide(e, True)
             if self.look_dirs.count(d) > 10:
                 e = edge(here, (here[0] + d[0], here[1] + d[1]))
-                self.map.votes[e] = -VOTES_TO_REJECT if self.map.votes.get(e, 0) <= 0 else VOTES_TO_DECIDE
+                # FIX: only call it a line when the evidence is clearly positive
+                self.map.decide(e, self.map.votes.get(e, 0) >= LOOK_DECIDE)
             self.stop()
             return
         self.look_dirs = []
@@ -664,8 +940,23 @@ class Explorer:
 
         self.read_pose()
         self.frame += 1
-        if self.frame % 2 == 0 and self.turn_rate < MAX_TURN_RATE:
+        # FIX: the supervisor writes customData after the robot has started,
+        # so read FinalTime / NTargets again until they show up
+        if not getattr(self, "got_data", False):
+            data = self.robot.getCustomData().split()
+            if "NTargets" in data:
+                self.n_targets = int(data[data.index("NTargets") + 1])
+                self.final_time = float(data[data.index("FinalTime") + 1]) if "FinalTime" in data else self.final_time
+                self.got_data = True
+                print("[fix] customData: time limit %.0f, %d targets" % (self.final_time, self.n_targets))
+        # FIX: use the camera only while a ground sensor is on a line: then the
+        # pose (and so the projection of the grid into the image) is reliable
+        on_line = not self.ground or any(g.getValue() < GROUND_DARK for g in self.ground)
+        if self.frame % 2 == 0 and self.turn_rate < MAX_TURN_RATE and on_line \
+                and self.mode != "search":
             self.look_with_camera()
+        if self.mode in ("follow", "spin", "search"):
+            self.move_time += self.dt
         self.check_ground()
         self.track_nodes()
 
@@ -686,6 +977,8 @@ class Explorer:
                 self.follow()
         elif self.mode == "spin":
             self.spin()
+        elif self.mode == "search":
+            self.search_line()
         elif self.mode == "arrived":
             self.stop()
             self.at_node()

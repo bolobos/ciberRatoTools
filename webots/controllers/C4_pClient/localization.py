@@ -45,7 +45,8 @@ EXTRA_NOISE = 0.0           # >0 adds artificial noise to encoders/compass to
 # Robot / maze geometry
 # ---------------------------------------------------------------------------
 CELL = 0.15
-WHEEL_RADIUS = 0.0205       # calibrate with DEBUG_GPS (summary prints it)
+WHEEL_RADIUS = 0.0200       # FIX: was 0.0205; DEBUG_GPS calibration on 23 maps
+                            # gave 0.0200 (2.5 % along-track drift before)
 AXLE_LENGTH = 0.052         # calibrate with DEBUG_GPS (summary prints it)
 GPS_OFFSET = 0.0095         # GPS sits 9.5 mm behind the robot centre
 LINE_HALF = 0.0045          # lines are 0.009 m wide
@@ -459,6 +460,26 @@ class WebotsLocalizer:
 
     def set_pose(self):
         self.x, self.y, self.th = self.ekf.s
+
+    def snap_to_line(self, k, perp, line):
+        """FIX: ground sensor k is known to be on the line whose coordinate
+        `perp` (0 = x, 1 = y) is `line` (the robot lost the line and found it
+        again by searching). Move the estimate across the line so the sensor
+        sits on it. The normal update cannot do this when the error is already
+        larger than its gate."""
+        e = self.ekf
+        pt = e.sensor_point(k)
+        shift = line - pt[perp]
+        e.s[perp] += shift
+        for i in range(3):
+            if i != perp:
+                e.P[perp][i] = e.P[i][perp] = 0.0
+        e.P[perp][perp] = 0.004 ** 2
+        e.prev_pts = [None, None, None]
+        e.runs = [None, None, None]
+        e.pending_end = None
+        self.set_pose()
+        return shift
 
     # -- DEBUG ONLY ------------------------------------------------------------
     def gps_centre(self, th):
