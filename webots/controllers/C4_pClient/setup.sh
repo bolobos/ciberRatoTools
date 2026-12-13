@@ -3,4 +3,4 @@
 # Executed by the bash that runs Webots, before Webots starts.
 # The controller is plain Python (C4_pClient.py), so there
 # is nothing to compile or install.
-exit 0
+true
