@@ -17,7 +17,7 @@ from controller import Robot
 # -------------------------------------------------------------
 # Independent debug switches. The first return to checkpoint 0 belongs to mapping.
 # All controller console output, including summaries and errors, follows its phase.
-DEBUG_MAPPING = False
+DEBUG_MAPPING = False    
 DEBUG_PLANNING = False
 
 # Optional fine-tuning (only active when the current phase debug is True).
@@ -42,14 +42,17 @@ TOUR_PATH_FILENAME = "planning.path"
 # The tour visits the checkpoints actually recorded in planning.out (0 included).
 # The saved path decides the direction; mapping camera scans trigger planned
 # 90-degree turns during approach and verify straight traversals.
-TOUR_VERIFY_CAMERA = True
-TOUR_TURN_SCAN_ROWS = (22, 23, 24, 25)  # Lower lateral rows for live planning turn triggers only.
+TOUR_VERIFY_CAMERA = False
+MAPPING_TURN_SCAN_ROWS = (21,22, 23, 24, 25)  # Lateral rows during mapping and first return.
+TOUR_TURN_SCAN_ROWS = (21, 22, 23, 24, 25)  # Lateral rows during checkpoint planning.
 TOUR_CAMERA_RETRY_SCANS = 2
 TOUR_SCAN_RECOVERY = True  # Bounded longitudinal probe only for a centred straight.
 TOUR_SCAN_PROBE_ENCODER = 0.50
 TOUR_SCAN_PROBE_INCREMENT = 0.25
 TOUR_SCAN_PROBE_SPEED = 1.0
 TOUR_DEPARTURE_GROUND_DELAY = 1.0  # Mask ground correction while leaving the node centre.
+TOUR_FIRST_DEPARTURE_EXTRA_ENCODER = 0.50  # Extra approach distance at checkpoint 0 only.
+TOUR_TURN_APPROACH_ADVANCE_ENCODER = 0.15  # Shorten only approaches to planned 90-degree turns.
 # Integer hundredths of relative costs, not seconds.
 TOUR_COST_STRAIGHT = 100
 TOUR_COST_TURN = 114
@@ -157,21 +160,22 @@ FRONTIER_SYMBOL = "?"     # Paths detected at junctions but not yet explored
 # Initial estimates from the old 0.082 m / 0.146 m and assumed wheel radius 0.0205 m.
 FIRST_STRAIGHT_ENCODER = 4.00
 DEFAULT_STRAIGHT_ENCODER = 7.5
+MAPPING_STRAIGHT_AFTER_TURN_ENCODER = 7.5  # Earlier camera scan after a turn
 # Initial map orientation: 0=North, 1=East, 2=South, 3=West.
 INITIAL_GRID_HEADING = 1  # Assumes the original initial bearing was 0 degrees (East).
 
 # Turn targets in signed wheel radians (relative to the start of each turn).
 # Left/right targets supplied by user; U-turn target retained.
 # Latest log measured U-turn L=-4.47764, R=4.47764 rad at completion.
-LEFT_TURN_ENCODERS = (3.0144, 7.45)
-RIGHT_TURN_ENCODERS = (7.45, 3.0144)
+LEFT_TURN_ENCODERS = (3.0144, 7.35)
+RIGHT_TURN_ENCODERS = (7.35, 3.0144)
 TURN180_ENCODERS = (-4.47136, 4.47136)
 TURN_TIMEOUT_SECONDS = 8.0
 # Relative mean wheel rotation after a turn (rad).
 # Latest log: 1 step at (5.652, 3.140), 7 steps at (6.28, 6.28), dt=0.016 s.
 # Integrated commanded L=0.793792, R=0.753600; mean=0.773696 rad.
 # Estimate, not a sensor measurement: old POST_TURN did not read encoders.
-POST_TURN_ENCODER = 0.773696
+POST_TURN_ENCODER = 0.87
 POST_TURN_GROUND_CORRECTION = True
 TURN_INNER_RATIO = 0.4
 TURN180_SPEED_RATIO = 0.5
@@ -1502,9 +1506,9 @@ def log_step_status(action_name="", details=""):
 # CAMERA IMAGE ANALYSIS
 # -------------------------------------------------------------
 def analyze_borders(image, width, height, side_scan_rows=None):
-    """Returns open directions; optional lateral rows for live tour turns."""
+    """Returns open directions; mapping lateral rows by default, tour rows when supplied."""
     center_x = int(width / 2)
-    scan_rows = [16, 19, 20, 21, 22, 23, 24, 25] if side_scan_rows is None else side_scan_rows
+    scan_rows = MAPPING_TURN_SCAN_ROWS if side_scan_rows is None else side_scan_rows
 
     debug_print("\n" + "=" * 70)
     debug_print(f"=== CAMERA ANALYSIS | Current Cell: ({grid_x}, {grid_y}) ===")
@@ -1884,19 +1888,20 @@ def goStraight(target=DEFAULT_STRAIGHT_ENCODER, speed=MAX_SPEED, label="STRAIGHT
     return False
 
 
-def post_turn_straight(speed=MAX_SPEED, turn_trigger=None):
+def post_turn_straight(speed=MAX_SPEED, turn_trigger=None, post_target=None):
     """Encoder-controlled straight exit, with optional ground correction."""
-    if not math.isfinite(POST_TURN_ENCODER) or POST_TURN_ENCODER < 0:
-        raise ValueError("POST_TURN_ENCODER must be finite and nonnegative")
-    if POST_TURN_ENCODER == 0:
+    target = POST_TURN_ENCODER if post_target is None else post_target
+    if not math.isfinite(target) or target < 0:
+        raise ValueError("Post-turn encoder target must be finite and nonnegative")
+    if target == 0:
         if turn_trigger is not None:
             raise ValueError("Camera turn approach requires positive POST_TURN_ENCODER")
         debug_print("[POST_TURN] Skipped (zero encoder target)")
         return True
-    debug_print(f"[POST_TURN] target={POST_TURN_ENCODER:.5f} rad | "
+    debug_print(f"[POST_TURN] target={target:.5f} rad | "
                 f"GROUND CORRECTION {'ON' if POST_TURN_GROUND_CORRECTION else 'OFF'}")
     # Fresh encoder origin, no lateral junction masking or routine stop at exit.
-    return goStraight(target=POST_TURN_ENCODER, speed=speed, label="POST_TURN",
+    return goStraight(target=target, speed=speed, label="POST_TURN",
                       use_ground_correction=POST_TURN_GROUND_CORRECTION,
                       lateral_branches=(), turn_trigger=turn_trigger)
 
@@ -1970,7 +1975,7 @@ def encoder_turn(name, targets, left_speed, right_speed):
     return False
 
 
-def controlled_turn(name, targets, left_speed, right_speed, speed, turn_trigger=None):
+def controlled_turn(name, targets, left_speed, right_speed, speed, turn_trigger=None, post_target=None):
     global checkpoint_latched, checkpoint_white_run
     if record_checkpoints and CHECKPOINTS_ENABLED and name in ("goLeft", "goRight"):
         # The next 90-degree turn is an independent node observation. A
@@ -1981,17 +1986,17 @@ def controlled_turn(name, targets, left_speed, right_speed, speed, turn_trigger=
         checkpoint_white_run = 0
     if not encoder_turn(name, targets, left_speed, right_speed):
         return False
-    return post_turn_straight(speed, turn_trigger=turn_trigger)
+    return post_turn_straight(speed, turn_trigger=turn_trigger, post_target=post_target)
 
 
-def goLeft(speed=MAX_SPEED, turn_trigger=None):
+def goLeft(speed=MAX_SPEED, turn_trigger=None, post_target=None):
     return controlled_turn("goLeft", LEFT_TURN_ENCODERS, speed * TURN_INNER_RATIO, speed, speed,
-                           turn_trigger=turn_trigger)
+                           turn_trigger=turn_trigger, post_target=post_target)
 
 
-def goRight(speed=MAX_SPEED, turn_trigger=None):
+def goRight(speed=MAX_SPEED, turn_trigger=None, post_target=None):
     return controlled_turn("goRight", RIGHT_TURN_ENCODERS, speed, speed * TURN_INNER_RATIO, speed,
-                           turn_trigger=turn_trigger)
+                           turn_trigger=turn_trigger, post_target=post_target)
 
 
 def turn180(speed=MAX_SPEED):
@@ -2438,7 +2443,7 @@ def tour_scan_observed(use_rolling=True):
     if frames is None:
         return None
     debug_print(f"[TOUR SCAN MODE] {'ROLLING' if rolling else 'STATIONARY'}")
-    return junction_observations(frames)
+    return junction_observations(frames, side_scan_rows=TOUR_TURN_SCAN_ROWS)
 
 
 def tour_probe_to(origin, target_offset):
@@ -2568,6 +2573,20 @@ def execute_checkpoint_path(route, graph, targets):
         # Frozen-map branches are retained even on a camera false negative.
         return [action for action, dh in (("LEFT", -1), ("RIGHT", 1))
                 if step_from_heading(*p, (heading + dh) % 4) in graph[p]]
+    def approach_distance(index, incoming_heading, nominal):
+        # Only the encoder-only planning replay: the camera mode retains its
+        # original trigger window, and mapping keeps its original distances.
+        if TOUR_VERIFY_CAMERA or index >= len(route)-1:
+            return nominal
+        change = (tour_heading(route[index], route[index+1])-incoming_heading) % 4
+        if change not in (1, 3):
+            return nominal
+        advance = TOUR_TURN_APPROACH_ADVANCE_ENCODER
+        if not math.isfinite(advance) or not 0 <= advance < nominal:
+            raise ValueError("Invalid planning turn approach advance")
+        distance = nominal - advance
+        debug_print(f"[TOUR EARLY TURN] node={route[index]} | approach={nominal:.4f}->{distance:.4f} rad")
+        return distance
     def next_turn(index, incoming_heading, nominal, phase, offset=0.0):
         # The upcoming action belongs to the NEXT route node, never the
         # intersection currently being crossed by the straight/arc primitive.
@@ -2596,8 +2615,9 @@ def execute_checkpoint_path(route, graph, targets):
         if len(route)==1:
             return stop_and_settle()
         first_h = tour_heading(route[0],route[1])
-        incoming_trigger = next_turn(1, first_h, depart, "DEPARTURE", offset=half)
-        if not tour_spin(first_h) or not half_move(depart,"TOUR_DEPARTURE",route[0], incoming_trigger):
+        first_depart = approach_distance(1, first_h, depart + TOUR_FIRST_DEPARTURE_EXTRA_ENCODER)
+        incoming_trigger = next_turn(1, first_h, first_depart, "DEPARTURE", offset=half)
+        if not tour_spin(first_h) or not half_move(first_depart,"TOUR_DEPARTURE",route[0], incoming_trigger):
             return False
         grid_x,grid_y = step_from_heading(*start_junction,first_h)
         for i in range(1,len(route)):
@@ -2621,8 +2641,9 @@ def execute_checkpoint_path(route, graph, targets):
                     return False
                 grid_x,grid_y = center
                 mark(p)
-                outgoing_trigger = next_turn(i+1, next_h, depart, "DEPARTURE", offset=half)
-                if not tour_spin(next_h) or not half_move(depart,"TOUR_REVERSAL_EXIT",p, outgoing_trigger):
+                exit_distance = approach_distance(i+1, next_h, depart)
+                outgoing_trigger = next_turn(i+1, next_h, exit_distance, "DEPARTURE", offset=half)
+                if not tour_spin(next_h) or not half_move(exit_distance,"TOUR_REVERSAL_EXIT",p, outgoing_trigger):
                     return False
             else:
                 action = {0:"STRAIGHT",1:"RIGHT",3:"LEFT"}[rotation]
@@ -2646,7 +2667,7 @@ def execute_checkpoint_path(route, graph, targets):
                     # Do not steer toward a visible branch during straight
                     # traversal, even if it is absent from the saved map.
                     lateral = set(lateral_at(p,grid_heading)) | (observed & {"LEFT", "RIGHT"})
-                    distance = DEFAULT_STRAIGHT_ENCODER-offset
+                    distance = approach_distance(i+1, next_h, DEFAULT_STRAIGHT_ENCODER-offset)
                     outgoing_trigger = next_turn(i+1, next_h, distance, "STRAIGHT", offset=offset)
                     ok = goStraight(target=distance,label="TOUR_STRAIGHT",
                                     use_ground_correction=True,
@@ -2654,8 +2675,10 @@ def execute_checkpoint_path(route, graph, targets):
                                     junction_reference_target=DEFAULT_STRAIGHT_ENCODER,
                                     turn_trigger=outgoing_trigger)
                 else:
-                    outgoing_trigger = next_turn(i+1, next_h, POST_TURN_ENCODER, "POST_TURN")
-                    ok = goLeft(turn_trigger=outgoing_trigger) if action=="LEFT" else goRight(turn_trigger=outgoing_trigger)
+                    exit_distance = approach_distance(i+1, next_h, POST_TURN_ENCODER)
+                    outgoing_trigger = next_turn(i+1, next_h, exit_distance, "POST_TURN")
+                    ok = (goLeft(turn_trigger=outgoing_trigger, post_target=exit_distance) if action=="LEFT"
+                          else goRight(turn_trigger=outgoing_trigger, post_target=exit_distance))
                 if not ok:
                     return False
                 mark(p)
@@ -2837,7 +2860,7 @@ while True:
             target = DEFAULT_STRAIGHT_ENCODER
             label = "CONSECUTIVE_STRAIGHT"
         else:
-            target = DEFAULT_STRAIGHT_ENCODER
+            target = MAPPING_STRAIGHT_AFTER_TURN_ENCODER
             label = "STRAIGHT_AFTER_TURN"
         is_first_movement = False
         debug_print(f"  -> {label}: target = {target:.4f} rad")
