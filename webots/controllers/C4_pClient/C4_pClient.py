@@ -20,6 +20,22 @@ from controller import Robot
 DEBUG_MAPPING = False    
 DEBUG_PLANNING = False
 
+# -------------------------------------------------------------
+# BASIC ENCODER CALIBRATION: only these five movement values to tune.
+# All values are relative wheel rotation in radians, not metres.
+# -------------------------------------------------------------
+FIRST_STRAIGHT_ENCODER = 4      # First mapping movement only.
+DEFAULT_STRAIGHT_ENCODER = 7.50    # Normal full corridor movement.
+RETURN_JUNCTION_ENCODER = 3.5    # Approach to the centre before a 90-degree turn.
+TURN90_ENCODER = 2.23568           # Absolute wheel target for an in-place quarter turn.
+POST_TURN_ENCODER = 0.87           # Short advance after a mapping/return U-turn only.
+
+# Calculated automatically: do not tune these separately.
+LEFT_TURN_ENCODERS = (-TURN90_ENCODER, TURN90_ENCODER)
+RIGHT_TURN_ENCODERS = (TURN90_ENCODER, -TURN90_ENCODER)
+TURN180_ENCODERS = (-2.0 * TURN90_ENCODER, 2.0 * TURN90_ENCODER)
+# Quarter-turn departure is DEFAULT_STRAIGHT_ENCODER - RETURN_JUNCTION_ENCODER.
+
 # Optional fine-tuning (only active when the current phase debug is True).
 DEBUG_MAP_EVERY_STEP = True  # False: maps only at decision/scan/movement boundaries
 DEBUG_ENCODERS = True        # Straight/turn tuning logs
@@ -33,7 +49,6 @@ RETURN_TO_START = True      # Return to checkpoint 0 (start junction) in plannin
 RETURN_ON_INCOMPLETE = True  # Return also when exploration is exhausted, if pose is confirmed
 RETURN_USE_MAPPED_SHORTCUTS = True  # Allow mapped links between already surveyed nodes
 RETURN_VERIFY_SHORTCUTS = True  # Confirm any untraversed transition with the camera before moving
-RETURN_JUNCTION_ENCODER = 3.75  # Tune distance from a normal corridor pose to junction center
 
 # Phase 2: preserve the map and export the closed tour separately.
 PLAN_CHECKPOINT_TOUR = True
@@ -43,16 +58,14 @@ TOUR_PATH_FILENAME = "planning.path"
 # The saved path decides the direction; mapping camera scans trigger planned
 # 90-degree turns during approach and verify straight traversals.
 TOUR_VERIFY_CAMERA = False
-MAPPING_TURN_SCAN_ROWS = (21,22, 23, 24, 25)  # Lateral rows during mapping and first return.
-TOUR_TURN_SCAN_ROWS = (21, 22, 23, 24, 25)  # Lateral rows during checkpoint planning.
+MAPPING_TURN_SCAN_ROWS = (14,15,16,17,18,19,20,21,22, 23, 24, 25)  # Lateral rows during mapping and first return.
+TOUR_TURN_SCAN_ROWS = (14,15,16,17,18,19,20,21, 22, 23, 24, 25)  # Lateral rows during checkpoint planning.
 TOUR_CAMERA_RETRY_SCANS = 2
 TOUR_SCAN_RECOVERY = True  # Bounded longitudinal probe only for a centred straight.
 TOUR_SCAN_PROBE_ENCODER = 0.50
 TOUR_SCAN_PROBE_INCREMENT = 0.25
 TOUR_SCAN_PROBE_SPEED = 1.0
 TOUR_DEPARTURE_GROUND_DELAY = 1.0  # Mask ground correction while leaving the node centre.
-TOUR_FIRST_DEPARTURE_EXTRA_ENCODER = 0.50  # Extra approach distance at checkpoint 0 only.
-TOUR_TURN_APPROACH_ADVANCE_ENCODER = 0.15  # Shorten only approaches to planned 90-degree turns.
 # Integer hundredths of relative costs, not seconds.
 TOUR_COST_STRAIGHT = 100
 TOUR_COST_TURN = 114
@@ -120,7 +133,7 @@ CHECKPOINT_DEAD_END_MAX_DRIFT = 0.05  # wheel radians during stationary check
 # Only usable after a confirmed dead-end scan, never at an ordinary corner.
 CHECKPOINT_DEAD_END_ARRIVAL_WINDOW = 0.50
 CHECKPOINT_DEAD_END_ARRIVAL_MIN_SPAN = 0.12
-CHECKPOINT_DEAD_END_ARRIVAL_MAX_REMAINING = 0.06
+CHECKPOINT_DEAD_END_ARRIVAL_MAX_REMAINING = 0.10
 CHECKPOINT_DEAD_END_ARRIVAL_MIN_DELTA = 100.0
 CHECKPOINT_RELEASE_SAMPLES = 3
 CHECKPOINT_REVISIT_RADIUS = 1  # Manhattan distance in logical map units; 0 = exact cell only
@@ -156,28 +169,12 @@ BLACK_RGB_THRESHOLD = 120
 UNEXPLORED_SYMBOL = "u"   # Rest of the grid (completely unknown)
 FRONTIER_SYMBOL = "?"     # Paths detected at junctions but not yet explored
 
-# Encoder targets in radians of wheel rotation, NOT absolute sensor values.
-# Initial estimates from the old 0.082 m / 0.146 m and assumed wheel radius 0.0205 m.
-FIRST_STRAIGHT_ENCODER = 4.00
-DEFAULT_STRAIGHT_ENCODER = 7.5
-MAPPING_STRAIGHT_AFTER_TURN_ENCODER = 7.5  # Earlier camera scan after a turn
 # Initial map orientation: 0=North, 1=East, 2=South, 3=West.
 INITIAL_GRID_HEADING = 1  # Assumes the original initial bearing was 0 degrees (East).
 
-# Turn targets in signed wheel radians (relative to the start of each turn).
-# Left/right targets supplied by user; U-turn target retained.
-# Latest log measured U-turn L=-4.47764, R=4.47764 rad at completion.
-LEFT_TURN_ENCODERS = (3.0144, 7.35)
-RIGHT_TURN_ENCODERS = (7.35, 3.0144)
-TURN180_ENCODERS = (-4.47136, 4.47136)
+# Internal motion-control settings (not distance calibration).
 TURN_TIMEOUT_SECONDS = 8.0
-# Relative mean wheel rotation after a turn (rad).
-# Latest log: 1 step at (5.652, 3.140), 7 steps at (6.28, 6.28), dt=0.016 s.
-# Integrated commanded L=0.793792, R=0.753600; mean=0.773696 rad.
-# Estimate, not a sensor measurement: old POST_TURN did not read encoders.
-POST_TURN_ENCODER = 0.87
 POST_TURN_GROUND_CORRECTION = True
-TURN_INNER_RATIO = 0.4
 TURN180_SPEED_RATIO = 0.5
 CAMERA_SCAN_FRAMES = 3
 MAX_STATE_ACTION_REPEATS = 2
@@ -190,6 +187,7 @@ ENCODER_HEADING_KP = 1.0
 # Fractions of the current straight encoder target (initial estimates; tune in Webots).
 JUNCTION_GROUND_OFF_START = 0.48
 JUNCTION_GROUND_OFF_END = 0.62
+TURN_APPROACH_GROUND_OFF_LAST = 0.50  # Mask both sides only over the final wheel radians before a quarter turn.
 # Only used for a deliberate stop (final approach or centre reversal).
 SLOWDOWN_ENCODER_RAD = 0.8
 # Lower bound for the last encoder tick, not an approach-speed ramp.
@@ -1724,6 +1722,35 @@ def encoder_delta(start, current):
     return dl, dr, (dl + dr) / 2.0
 
 
+def intersection_log(phase, event, node, action, observed=None, expected=None,
+                     destination=None, origin=None, detail=None):
+    """Optional intersection trace; logical pose only, no extra robot.step()."""
+    if not (DEBUG_PLANNING if phase == "PLANNING" else DEBUG_MAPPING):
+        return None
+    enc = read_encoders()
+    gs = (gs_left.getValue(), gs_center.getValue(), gs_right.getValue())
+    gs_text = ",".join(f"{name}={v:.1f}({'N' if v < GROUND_BLACK_THRESHOLD else 'B'})"
+                       for name, v in zip(("L", "C", "R"), gs))
+    camera_text = "NOT_CHECKED" if observed is None else str(sorted(observed))
+    expected_text = "N/A" if expected is None else str(sorted(expected))
+    parts = [f"[INTERSECTION {phase} {event}] step={step_counter}",
+             f"time={robot.getTime():.3f}s", f"cell=({grid_x},{grid_y})",
+             f"node={node}", f"heading={HEADING_NAMES[grid_heading]}",
+             f"action={action}", f"camera={camera_text}", f"map_branches={expected_text}",
+             f"checkpoint={checkpoint_cells.get(node, '-')}",
+             f"GS[{gs_text}]", f"enc_abs L={enc[0]:.4f} R={enc[1]:.4f} rad"]
+    if destination is not None:
+        parts.append(f"destination={destination}")
+    if origin is not None:
+        dl, dr, mean = encoder_delta(origin, enc)
+        parts.append(f"enc_delta L={dl:.4f} R={dr:.4f} mean={mean:.4f} L-R={dl-dr:+.4f} rad")
+    if detail is not None:
+        parts.append(detail)
+    # Follow the corresponding phase debug switch; RETURN belongs to mapping.
+    print(" | ".join(parts), flush=True)
+    return enc
+
+
 def should_disable_ground_correction(chosen_move, available_moves, traveled, target):
     """True only inside the tunable encoder window of a lateral junction."""
     return (chosen_move == "STRAIGHT"
@@ -1804,8 +1831,12 @@ def goStraight(target=DEFAULT_STRAIGHT_ENCODER, speed=MAX_SPEED, label="STRAIGHT
 
         # Outside the junction window, both ground corrections are available.
         # Inside it, ignore only the side(s) with a known lateral branch.
-        junction_window = should_disable_ground_correction(
-            "STRAIGHT", lateral_branches, traveled + progress_offset, junction_target)
+        if label == "TURN_CENTER_APPROACH":
+            # Keep line correction until the final short approach to the spin.
+            junction_window = remaining <= TURN_APPROACH_GROUND_OFF_LAST
+        else:
+            junction_window = should_disable_ground_correction(
+                "STRAIGHT", lateral_branches, traveled + progress_offset, junction_target)
         if lateral_branches and junction_window != previous_junction_window:
             debug_print(f"[JUNCTION] progress={traveled:.4f}/{target:.4f} rad "
                         f"({100*traveled/target:.1f}%) | "
@@ -1984,18 +2015,43 @@ def controlled_turn(name, targets, left_speed, right_speed, speed, turn_trigger=
         reject_checkpoint_run()
         checkpoint_latched = False
         checkpoint_white_run = 0
+    quarter_turn = name in ("goLeft", "goRight")
+    if quarter_turn:
+        # The old arc translated through the junction. A spin does not:
+        # reach the node centre first and leave it by a complementary half-cell.
+        half = RETURN_JUNCTION_ENCODER
+        depart = DEFAULT_STRAIGHT_ENCODER - half if post_target is None else post_target
+        if not (math.isfinite(half) and 0 < half < DEFAULT_STRAIGHT_ENCODER
+                and math.isfinite(depart) and depart > 0):
+            raise ValueError("Invalid centred turn distances")
+        if not goStraight(target=half, speed=speed, label="TURN_CENTER_APPROACH",
+                          use_ground_correction=True,
+                          lateral_branches=("LEFT", "RIGHT"),
+                          junction_reference_target=DEFAULT_STRAIGHT_ENCODER):
+            return False
+    if quarter_turn and record_checkpoints:
+        reject_checkpoint_run()
     if not encoder_turn(name, targets, left_speed, right_speed):
         return False
+    if quarter_turn:
+        return goStraight(target=depart, speed=speed, label="POST_TURN",
+                          use_ground_correction=POST_TURN_GROUND_CORRECTION,
+                          ground_correction_start=TOUR_DEPARTURE_GROUND_DELAY,
+                          lateral_branches=("LEFT", "RIGHT"), progress_offset=half,
+                          junction_reference_target=DEFAULT_STRAIGHT_ENCODER,
+                          turn_trigger=turn_trigger)
     return post_turn_straight(speed, turn_trigger=turn_trigger, post_target=post_target)
 
 
 def goLeft(speed=MAX_SPEED, turn_trigger=None, post_target=None):
-    return controlled_turn("goLeft", LEFT_TURN_ENCODERS, speed * TURN_INNER_RATIO, speed, speed,
+    spin_speed = speed * TURN180_SPEED_RATIO
+    return controlled_turn("goLeft", LEFT_TURN_ENCODERS, -spin_speed, spin_speed, speed,
                            turn_trigger=turn_trigger, post_target=post_target)
 
 
 def goRight(speed=MAX_SPEED, turn_trigger=None, post_target=None):
-    return controlled_turn("goRight", RIGHT_TURN_ENCODERS, speed, speed * TURN_INNER_RATIO, speed,
+    spin_speed = speed * TURN180_SPEED_RATIO
+    return controlled_turn("goRight", RIGHT_TURN_ENCODERS, spin_speed, -spin_speed, speed,
                            turn_trigger=turn_trigger, post_target=post_target)
 
 
@@ -2146,6 +2202,8 @@ def return_shortcut_scan_allows(action):
         observed = junction_observations(frames)
     if DEBUG_MAPPING:
         mapping_debug_print(f"[RETURN SHORTCUT SCAN] planned={action} | observed={sorted(observed)}")
+    intersection_log("RETURN", "SHORTCUT_SCAN", step_from_heading(grid_x, grid_y, grid_heading),
+                     action, observed=observed, detail=f"confirmed={action in observed}")
     return action in observed
 
 
@@ -2188,6 +2246,12 @@ def return_to_start():
             set_wheel_speeds(0.0, 0.0)
             record_checkpoints = previous_record_checkpoints
             return False
+        return_node = step_from_heading(*state)
+        return_expected = [m for m in ("LEFT", "STRAIGHT", "RIGHT")
+                           if get_branch_probe_coord(*state, m) in junction_links.get(return_node, set())]
+        return_origin = intersection_log("RETURN", "DECISION", return_node, action,
+                                         expected=return_expected, destination=expected[:2],
+                                         detail=f"route_step={index}/{len(plan)}")
         if not return_transition_is_traversed(state, action, result):
             if not return_shortcut_scan_allows(action):
                 set_wheel_speeds(0.0, 0.0)
@@ -2209,12 +2273,14 @@ def return_to_start():
         else:
             success = turn180()
         if not success:
+            intersection_log("RETURN", "FAILED", return_node, action, origin=return_origin)
             set_wheel_speeds(0.0, 0.0)
             record_checkpoints = previous_record_checkpoints
             mapping_debug_print(f"[RETURN FAILED] {action} interrupted; robot stopped.")
             return False
         grid_x, grid_y, grid_heading = expected
         path_history.append(action)
+        intersection_log("RETURN", "DONE", return_node, action, origin=return_origin)
         log_step_status("Return step", f"{action} completed")
     state = (grid_x, grid_y, grid_heading)
     if state[:2] not in junction_links.get(target, set()) or step_from_heading(*state) != target:
@@ -2232,6 +2298,8 @@ def return_to_start():
         return False
     if DEBUG_MAPPING:
         mapping_debug_print(f"[RETURN FINAL] checkpoint 0={target} | target={distance:.5f} rad")
+    return_origin = intersection_log("RETURN", "DECISION", target, "FINAL_APPROACH",
+                                     destination=target, detail=f"target={distance:.4f} rad")
     if not goStraight(target=distance, label="RETURN_TO_START",
                       use_ground_correction=False, lateral_branches=(), stop_at_end=True):
         set_wheel_speeds(0.0, 0.0)
@@ -2243,6 +2311,7 @@ def return_to_start():
         record_checkpoints = previous_record_checkpoints
         return False
     record_checkpoints = previous_record_checkpoints
+    intersection_log("RETURN", "DONE", target, "FINAL_APPROACH", origin=return_origin)
     mapping_debug_print(f"[RETURN COMPLETE] Checkpoint 0 at {target} reached (encoder estimate). Robot stopped.")
     return True
 
@@ -2416,7 +2485,7 @@ def tour_spin(new_heading):
     change = (new_heading-grid_heading)%4
     if change == 0:
         return True
-    # The 90 degree in-place spin is derived from the calibrated 180.
+    # Both 90 and 180 degree spins use the same basic angle calibration.
     factor = 1.0 if change == 2 else (-0.5 if change == 1 else 0.5)
     targets = tuple(v*factor for v in TURN180_ENCODERS)
     speed = MAX_SPEED*TURN180_SPEED_RATIO
@@ -2548,7 +2617,7 @@ def execute_checkpoint_path(route, graph, targets):
     """Replay the saved node list using the existing corridor-midpoint model.
 
     Start/end and reversals explicitly reach the node centre. Ordinary
-    junctions use the calibrated straight/arc primitives, from corridor
+    junctions use straight moves and node-centred quarter turns, from corridor
     midpoint to corridor midpoint. The map and checkpoint IDs are frozen.
     The file determines actions in advance. The mapping camera triggers
     90-degree turns on their approach and confirms straight traversals.
@@ -2563,7 +2632,7 @@ def execute_checkpoint_path(route, graph, targets):
     record_checkpoints = False
     visited = set()
     half = RETURN_JUNCTION_ENCODER
-    # Existing calibration is 3.75/7.5. Use complementary half for departure.
+    # Use the complementary distance for departure in every phase.
     depart = DEFAULT_STRAIGHT_ENCODER-half
     def mark(p):
         if p in targets:
@@ -2573,20 +2642,6 @@ def execute_checkpoint_path(route, graph, targets):
         # Frozen-map branches are retained even on a camera false negative.
         return [action for action, dh in (("LEFT", -1), ("RIGHT", 1))
                 if step_from_heading(*p, (heading + dh) % 4) in graph[p]]
-    def approach_distance(index, incoming_heading, nominal):
-        # Only the encoder-only planning replay: the camera mode retains its
-        # original trigger window, and mapping keeps its original distances.
-        if TOUR_VERIFY_CAMERA or index >= len(route)-1:
-            return nominal
-        change = (tour_heading(route[index], route[index+1])-incoming_heading) % 4
-        if change not in (1, 3):
-            return nominal
-        advance = TOUR_TURN_APPROACH_ADVANCE_ENCODER
-        if not math.isfinite(advance) or not 0 <= advance < nominal:
-            raise ValueError("Invalid planning turn approach advance")
-        distance = nominal - advance
-        debug_print(f"[TOUR EARLY TURN] node={route[index]} | approach={nominal:.4f}->{distance:.4f} rad")
-        return distance
     def next_turn(index, incoming_heading, nominal, phase, offset=0.0):
         # The upcoming action belongs to the NEXT route node, never the
         # intersection currently being crossed by the straight/arc primitive.
@@ -2612,10 +2667,12 @@ def execute_checkpoint_path(route, graph, targets):
                           stop_at_end=not leaving_node, turn_trigger=turn_trigger)
     try:
         mark(route[0])
+        intersection_log("PLANNING", "START", start_junction, "DEPARTURE" if len(route)>1 else "FINISH",
+                         detail=f"route_node={route[0]} | route_step=0/{len(route)-1}")
         if len(route)==1:
             return stop_and_settle()
         first_h = tour_heading(route[0],route[1])
-        first_depart = approach_distance(1, first_h, depart + TOUR_FIRST_DEPARTURE_EXTRA_ENCODER)
+        first_depart = depart
         incoming_trigger = next_turn(1, first_h, first_depart, "DEPARTURE", offset=half)
         if not tour_spin(first_h) or not half_move(first_depart,"TOUR_DEPARTURE",route[0], incoming_trigger):
             return False
@@ -2627,23 +2684,33 @@ def execute_checkpoint_path(route, graph, targets):
                 raise ValueError(f"Route/pose mismatch at {p}")
             debug_print(f"[TOUR STEP {i}/{len(route)-1}] node={p} heading={HEADING_NAMES[grid_heading]}")
             if i==len(route)-1:
+                tour_origin = intersection_log("PLANNING", "DECISION", center, "FINAL_APPROACH",
+                                               destination=center, detail=f"route_node={p} | route_step={i}/{len(route)-1} | target={half:.4f} rad")
                 if not half_move(half,"TOUR_FINAL_APPROACH",p):
+                    intersection_log("PLANNING", "FAILED", center, "FINAL_APPROACH", origin=tour_origin)
                     return False
                 grid_x,grid_y = center
                 mark(p)
+                intersection_log("PLANNING", "DONE", center, "FINAL_APPROACH", origin=tour_origin)
                 break
             next_h = tour_heading(p,route[i+1])
             rotation = (next_h-grid_heading)%4
             if rotation==2:
+                action = "TURN180"
+                tour_origin = intersection_log("PLANNING", "DECISION", center, action,
+                                               destination=step_from_heading(*center,next_h),
+                                               detail=f"route_node={p} | route_step={i}/{len(route)-1}")
                 # Unlike exploration's corridor U-turn, actually reach the
                 # dead-end node before reversing, so its target is visited.
                 if not half_move(half,"TOUR_REVERSAL_APPROACH",p):
+                    intersection_log("PLANNING", "FAILED", center, action, origin=tour_origin)
                     return False
                 grid_x,grid_y = center
                 mark(p)
-                exit_distance = approach_distance(i+1, next_h, depart)
+                exit_distance = depart
                 outgoing_trigger = next_turn(i+1, next_h, exit_distance, "DEPARTURE", offset=half)
                 if not tour_spin(next_h) or not half_move(exit_distance,"TOUR_REVERSAL_EXIT",p, outgoing_trigger):
+                    intersection_log("PLANNING", "FAILED", center, action, origin=tour_origin)
                     return False
             else:
                 action = {0:"STRAIGHT",1:"RIGHT",3:"LEFT"}[rotation]
@@ -2663,11 +2730,15 @@ def execute_checkpoint_path(route, graph, targets):
                     confirmed, offset, observed = tour_scan_allows(action, p, expected)
                     if not confirmed:
                         return False
+                tour_origin = intersection_log("PLANNING", "DECISION", center, action,
+                                               observed=observed if TOUR_VERIFY_CAMERA else None,
+                                               expected=expected, destination=step_from_heading(*center,next_h),
+                                               detail=f"route_node={p} | route_step={i}/{len(route)-1}")
                 if action=="STRAIGHT":
                     # Do not steer toward a visible branch during straight
                     # traversal, even if it is absent from the saved map.
                     lateral = set(lateral_at(p,grid_heading)) | (observed & {"LEFT", "RIGHT"})
-                    distance = approach_distance(i+1, next_h, DEFAULT_STRAIGHT_ENCODER-offset)
+                    distance = DEFAULT_STRAIGHT_ENCODER-offset
                     outgoing_trigger = next_turn(i+1, next_h, distance, "STRAIGHT", offset=offset)
                     ok = goStraight(target=distance,label="TOUR_STRAIGHT",
                                     use_ground_correction=True,
@@ -2675,16 +2746,18 @@ def execute_checkpoint_path(route, graph, targets):
                                     junction_reference_target=DEFAULT_STRAIGHT_ENCODER,
                                     turn_trigger=outgoing_trigger)
                 else:
-                    exit_distance = approach_distance(i+1, next_h, POST_TURN_ENCODER)
+                    exit_distance = depart
                     outgoing_trigger = next_turn(i+1, next_h, exit_distance, "POST_TURN")
                     ok = (goLeft(turn_trigger=outgoing_trigger, post_target=exit_distance) if action=="LEFT"
                           else goRight(turn_trigger=outgoing_trigger, post_target=exit_distance))
                 if not ok:
+                    intersection_log("PLANNING", "FAILED", center, action, origin=tour_origin)
                     return False
                 mark(p)
             incoming_trigger = outgoing_trigger
             grid_heading = next_h
             grid_x,grid_y = step_from_heading(*center,next_h)
+            intersection_log("PLANNING", "DONE", center, action, origin=tour_origin)
         return (visited==set(targets) and (grid_x,grid_y)==start_junction and stop_and_settle())
     finally:
         set_wheel_speeds(0.0,0.0)
@@ -2811,6 +2884,8 @@ while True:
     pending_junction_visit = needs_current_junction_visit(available_moves)
     if not frontier_cells and not pending_junction_visit:
         complete = start_junction is not None and not scan_conflicts
+        intersection_log("MAPPING", "END_SCAN", checkpoint_approach_node, "FINISH",
+                         observed=available_moves, detail=f"frontiers={len(frontier_cells)} | complete={complete}")
         finish_exploration(complete, "No known frontiers remain" if complete else f"Unresolved scan conflicts: {sorted(scan_conflicts)}")
         break
 
@@ -2839,12 +2914,19 @@ while True:
         elif not recent_uturn and state_action_attempts.get((state, "TURN180"), 0) < MAX_STATE_ACTION_REPEATS:
             chosen_move = "TURN180"
         else:
+            intersection_log("MAPPING", "END_SCAN", checkpoint_approach_node, "NO_ACTION",
+                             observed=available_moves, detail=f"frontiers={len(frontier_cells)}")
             finish_exploration(False, "No safe new exploration action")
             break
     state_action_attempts[(state, chosen_move)] = state_action_attempts.get((state, chosen_move), 0) + 1
 
     # 3. Validation and Recording
     debug_print(f"\n>>> FINAL DECISION: '{chosen_move}'")
+    intersection_node = checkpoint_approach_node
+    intersection_origin = intersection_log(
+        "MAPPING", "DECISION", intersection_node, chosen_move, observed=available_moves,
+        destination=get_target_coord(grid_x, grid_y, grid_heading, chosen_move),
+        detail=f"frontiers={len(frontier_cells)} | scan={'ROLLING' if rolling else 'STATIONARY'}")
     path_history.append(chosen_move)
 
     # 4. Execute physical movement; commit logical pose only after success.
@@ -2856,12 +2938,11 @@ while True:
         if is_first_movement:
             target = FIRST_STRAIGHT_ENCODER
             label = "FIRST_STRAIGHT"
-        elif len(path_history) >= 2 and path_history[-2] == "STRAIGHT":
-            target = DEFAULT_STRAIGHT_ENCODER
-            label = "CONSECUTIVE_STRAIGHT"
         else:
-            target = MAPPING_STRAIGHT_AFTER_TURN_ENCODER
-            label = "STRAIGHT_AFTER_TURN"
+            target = DEFAULT_STRAIGHT_ENCODER
+            # Keep diagnostic labels; both use the same distance.
+            label = ("CONSECUTIVE_STRAIGHT" if len(path_history) >= 2
+                     and path_history[-2] == "STRAIGHT" else "STRAIGHT_AFTER_TURN")
         is_first_movement = False
         debug_print(f"  -> {label}: target = {target:.4f} rad")
         lateral_branches = [move for move in ("LEFT", "RIGHT") if move in available_moves]
@@ -2889,6 +2970,8 @@ while True:
         success = turn180()
 
     if not success:
+        intersection_log("MAPPING", "FAILED", intersection_node, chosen_move,
+                         origin=intersection_origin, detail="logical_destination_not_confirmed")
         set_wheel_speeds(0.0, 0.0)
         log_step_status("Movement failed", f"{chosen_move} interrupted; logical destination is not confirmed")
         export_map_to_txt(MAPPING_FILENAME)
@@ -2901,6 +2984,7 @@ while True:
         dead_end_arrival_samples.clear()
         dead_end_arrival_state = None
     commit_motion_checkpoint((grid_x, grid_y))
+    intersection_log("MAPPING", "DONE", intersection_node, chosen_move, origin=intersection_origin)
     log_step_status("Movement complete", f"{chosen_move} completed | Estimated logical pose")
     export_map_to_txt(MAPPING_FILENAME)
 
